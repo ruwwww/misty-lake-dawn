@@ -1,6 +1,8 @@
 # Misty Lake at Dawn
 
-[Watch Demo Video (MP4)](./demo.mp4)
+[![Misty Lake at Dawn Demo](./demo.gif)](./demo.mp4)
+
+*[Watch full 720p MP4](./demo.mp4)*
 
 Single-file real-time WebGL2 scene built with Three.js:
 - Hybrid SDF + raster G-buffer pipeline
