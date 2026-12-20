@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>Misty Lake at Dawn — Hybrid SDF + Raster (three.js)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:system-ui,sans-serif;touch-action:none}
+  canvas{display:block;width:100vw;height:100vh;cursor:grab}
+  #hud{position:fixed;left:14px;bottom:12px;color:#fff;opacity:.6;font-size:12px;line-height:1.5;text-shadow:0 1px 3px #000;pointer-events:none}
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hud">drag = look · WASD = move · Space/E = up · Q/C = down · Shift = boost · F = fly/walk · Scroll / 1–5 = speed gear · R = reset · <span id="mode">FLY</span> · G<span id="gear">2</span> (<span id="spd">10</span> m/s) · <span id="fps"></span></div>
+<script type="module">
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const params = new URLSearchParams(location.search);
+const STILL = params.has('still');
+const SS = parseFloat(params.get('ss') || '1');
+
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', preserveDrawingBuffer: STILL });
+const W = parseInt(params.get('w')) || innerWidth, H = parseInt(params.get('h')) || innerHeight;
+const basePR = params.has('w') ? Math.min(devicePixelRatio, 2) : (params.has('ss') ? Math.min(devicePixelRatio, 2) * 0.75 : Math.min(devicePixelRatio, 1.25) * 0.75);
+renderer.setPixelRatio(basePR * SS);
+renderer.setSize(W, H, false);
+document.body.appendChild(renderer.domElement);
+
+const camera = new THREE.PerspectiveCamera(58, W / H, 0.1, 3000);
+camera.rotation.order = 'YXZ';
+
+// ---------------------------------------------------------------------------
+// Fungsi tinggi medan: ditulis SEKALI dalam GLSL skalar, otomatis diterjemahkan ke JS,
+// sehingga mesh segitiga, kembaran SDF, dan penempatan pohon di CPU memakai rumus yang sama.
+// ---------------------------------------------------------------------------
+const HF_GLSL = /* glsl */`
+float sstep(float a,float b,float x){ float t=clamp((x-a)/(b-a),0.,1.); return t*t*(3.-2.*t); }
+float hfn(float x,float z){
+  float dx=x*.8;
+  float dz=z+70.;
+  float d=sqrt(dx*dx+dz*dz);
+  float h=-3.+min(pow(max(d-50.,0.)/40.,1.4)*5.,55.);
+  float n=sin(x*.011+1.)*sin(z*.013+2.)+.5*sin(x*.027-z*.021)*sin(z*.031+x*.017)+.25*sin(x*.063+z*.057+1.)*sin(x*.049-z*.071);
+  float sn=sin(n*1.7);
+  float r=1.-sqrt(sn*sn+.06);
+  h+=62.*sstep(130.,430.,d)*(.35+.65*r*r);
+  h+=1.6*sin(x*.09)*sin(z*.11+1.)*sstep(45.,80.,d);
+  h+=.8*sin(x*.23+z*.19)*sstep(60.,90.,d);
+  return h;
+}
+float forestMaskH(float x,float z,float h){
+  float m=sstep(1.,3.,h)*(1.-sstep(34.,52.,h));
+  float cx=x;
+  float cz=z-14.;
+  m*=sstep(16.,30.,sqrt(cx*cx+cz*cz));
+  float p=sin(x*.07+z*.05)*sin(z*.09-x*.04)+.5*sin(x*.19+z*.13);
+  m*=sstep(-1.,-.15,p);
+  return m;
+}
+float forestMask(float x,float z){ return forestMaskH(x,z,hfn(x,z)); }
+float canopyH(float m,float x,float z){ return m*(9.+4.*sin(x*.31)*sin(z*.27)); }
+`;
+function glslToJs(src) {
+  return src.replace(/\bfloat\s+(\w+)\s*\(([^)]*)\)\s*\{/g, (m, n, a) => `function ${n}(${a.replace(/float\s+/g, '')}){`)
+            .replace(/\bfloat\s+(\w+)\s*=/g, 'let $1=');
+}
+const JSF = new Function(`
+  const {sin,abs,pow,max,min,sqrt,cos}=Math;
+  const clamp=(x,a,b)=>Math.min(Math.max(x,a),b);
+  ${glslToJs(HF_GLSL)}
+  return {hfn,forestMask,forestMaskH,sstep};`)();
+const { hfn, forestMaskH } = JSF;
+
+// ---------------------------------------------------------------------------
+// GLSL material umum (G-buffer + pantulan)
+// ---------------------------------------------------------------------------
+const COMMON = /* glsl */`
+${HF_GLSL}
+float hash31(vec3 p){ p=fract(p*0.3183099+.1); p*=17.; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+float vnoise(vec3 x){
+  vec3 i=floor(x), f=fract(x); f=f*f*(3.-2.*f);
+  return mix(mix(mix(hash31(i),hash31(i+vec3(1,0,0)),f.x),mix(hash31(i+vec3(0,1,0)),hash31(i+vec3(1,1,0)),f.x),f.y),
+             mix(mix(hash31(i+vec3(0,0,1)),hash31(i+vec3(1,0,1)),f.x),mix(hash31(i+vec3(0,1,1)),hash31(i+vec3(1,1,1)),f.x),f.y),f.z);
+}
+float fbm(vec3 p){ float a=.5,s=0.; for(int i=0;i<5;i++){ s+=a*vnoise(p); p=p*2.03+vec3(1.7,9.2,3.1); a*=.5; } return s; }
+float fbm3(vec3 p){ float a=.5,s=0.; for(int i=0;i<3;i++){ s+=a*vnoise(p); p=p*2.03+vec3(1.7,9.2,3.1); a*=.5; } return s; }
+float fbm2(vec3 p){ return .5*vnoise(p)+.25*vnoise(p*2.03+vec3(1.7,9.2,3.1)); }
+
+// id: 0 medan, 1 daun pinus, 2 batang, 3 papan dermaga, 4 tiang dermaga
+vec3 matAlbedo(float id, vec3 p, vec3 n){
+  if(id<.5){
+    float h=p.y, slope=1.-n.y;
+    float g=fbm2(p*.6), g2=fbm2(p*3.7), g3=vnoise(p*.07);
+    vec3 grass=mix(vec3(.05,.10,.035),vec3(.17,.19,.07),g)*(.6+.8*g2);
+    vec3 rock=mix(vec3(.24,.22,.21),vec3(.42,.38,.34),g2);
+    vec3 sand=mix(vec3(.17,.15,.12),vec3(.30,.27,.21),g2);
+    vec3 a=mix(sand,grass,sstep(.5,1.8,h+.8*(g-.5)));
+    a=mix(a,rock,sstep(.30,.55,slope+.15*(g2-.5)));
+    a=mix(a,rock*1.05,sstep(38.,60.,h+10.*(g3-.5)));
+    a=mix(a,vec3(.88,.90,.95),sstep(70.,95.,h+14.*(g3-.5))*(1.-sstep(.6,.85,slope)));
+    a*=mix(.55,1.,sstep(-.3,.6,h));   // tanah basah di tepi air
+    float f=forestMaskH(p.x,p.z,p.y);
+    a=mix(a,vec3(.022,.045,.022)*(.6+.9*g2),f);
+    return a;
+  } else if(id<1.5){
+    float g=fbm2(p*vec3(1.5,.9,1.5)); float g2=vnoise(p*9.);
+    return mix(vec3(.012,.030,.020),vec3(.040,.068,.034),g)*(.5+.9*g2);
+  } else if(id<2.5){ return vec3(.07,.045,.03)*(.6+.8*fbm2(p*vec3(6.,.5,6.))); }
+  else if(id<3.5){
+    float u=p.z/.16; float pid=floor(u); float f=fract(u);
+    float r=hash31(vec3(pid,3.,7.));
+    vec3 a=mix(vec3(.30,.23,.16),vec3(.40,.34,.27),r)*(.7+.6*fbm2(vec3(p.x*2.,p.y*3.,p.z*.5+pid)));
+    a*=mix(.15,1.,smoothstep(.0,.06,min(f,1.-f)));
+    return a;
+  }
+  return vec3(.13,.10,.075)*(.6+.8*fbm2(p*vec3(5.,1.,5.)));
+}
+float matRough(float id, vec3 p){
+  if(id<.5) return mix(.35,.88,sstep(.1,.9,p.y));
+  if(id<1.5) return .92; if(id<2.5) return .9; return .72;
+}
+float heightFn(float id, vec3 p){
+  if(id<.5) return .07*fbm2(p*2.)+.015*vnoise(p*11.);
+  if(id<1.5) return .06*vnoise(p*23.)+.04*vnoise(p*5.);
+  if(id<2.5) return .03*vnoise(p*vec3(14.,2.,14.));
+  if(id<3.5){ float f=fract(p.z/.16); return -.008*(1.-smoothstep(0.,.05,min(f,1.-f)))+.004*vnoise(p*vec3(3.,30.,.6)); }
+  return .01*vnoise(p*vec3(6.,1.,6.));
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Pass 1: rasterisasi segitiga -> G-buffer
+// ---------------------------------------------------------------------------
+const gFrag = /* glsl */`
+precision highp float;
+layout(location=0) out vec4 oAlb; layout(location=1) out vec4 oNor; layout(location=2) out vec4 oPos;
+in vec3 vW; in vec3 vN; uniform float uId; uniform vec3 uCamPos;
+${COMMON}
+void main(){
+  vec3 n=normalize(vN), p=vW;
+  float dist=length(p-uCamPos);
+  float h0=heightFn(uId,p);
+  float amp=1./(1.+dist*.04);
+  vec3 dpdx=dFdx(p), dpdy=dFdy(p);
+  vec3 r1=cross(dpdy,n), r2=cross(n,dpdx);
+  float det=dot(dpdx,r1);
+  if(abs(det)>1e-6){
+    float dhx=clamp(dFdx(h0),-.025,.025), dhy=clamp(dFdy(h0),-.025,.025);
+    n=normalize(abs(det)*n-sign(det)*amp*(dhx*r1+dhy*r2));
+  }
+  oAlb=vec4(matAlbedo(uId,p,n),matRough(uId,p));
+  oNor=vec4(n,0.);
+  oPos=vec4(p,dist);
+}`;
+const gVertStd = /* glsl */`
+in vec3 position; in vec3 normal;
+uniform mat4 modelMatrix, viewMatrix, projectionMatrix;
+out vec3 vW; out vec3 vN;
+void main(){ vec4 w=modelMatrix*vec4(position,1.); vW=w.xyz; vN=mat3(modelMatrix)*normal; gl_Position=projectionMatrix*viewMatrix*w; }`;
+const gVertInst = /* glsl */`
+in vec3 position; in vec3 normal; in mat4 instanceMatrix;
+uniform mat4 modelMatrix, viewMatrix, projectionMatrix;
+out vec3 vW; out vec3 vN;
+void main(){ mat4 M=modelMatrix*instanceMatrix; vec4 w=M*vec4(position,1.); vW=w.xyz; vN=normalize(mat3(M)*normal); gl_Position=projectionMatrix*viewMatrix*w; }`;
+const gVertTerrain = /* glsl */`
+in vec3 position;
+uniform mat4 modelMatrix, viewMatrix, projectionMatrix;
+out vec3 vW; out vec3 vN;
+${HF_GLSL}
+void main(){
+  vec4 w=modelMatrix*vec4(position,1.);
+  float h0=hfn(w.x,w.z);
+  w.y=h0;
+  float e=1.5;
+  vN=normalize(vec3(h0-hfn(w.x+e,w.z),e,h0-hfn(w.x,w.z+e)));
+  vW=w.xyz; gl_Position=projectionMatrix*viewMatrix*w;
+}`;
+
+const gRT = new THREE.WebGLRenderTarget(4, 4, {
+  count: 3, type: THREE.HalfFloatType, format: THREE.RGBAFormat,
+  minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true,
+});
+const rasterScene = new THREE.Scene();
+const mkMat = (id, vs) => new THREE.RawShaderMaterial({
+  glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: gFrag,
+  uniforms: { uId: { value: id }, uCamPos: { value: camera.position } },
+});
+function add(m, pos) { if (pos) m.position.set(...pos); m.frustumCulled = false; rasterScene.add(m); return m; }
+
+// medan (grid warped: rapat di tepi danau/dermaga, renggang di gunung jauh)
+{ const g = new THREE.PlaneGeometry(1, 1, 200, 200); g.rotateX(-Math.PI / 2);
+  const P = g.attributes.position;
+  for (let i = 0; i < P.count; i++) {
+    const u = P.getX(i) * 2, v = P.getZ(i) * 2;
+    const wx = Math.sign(u) * (Math.abs(u) * .22 + u * u * .78) * 700;
+    const wz = Math.sign(v) * (Math.abs(v) * .22 + v * v * .78) * (v < 0 ? 850 : 550);
+    P.setXYZ(i, wx, 0, wz);
+  }
+  add(new THREE.Mesh(g, mkMat(0, gVertTerrain)), [0, 0, 0]); }
+
+// dermaga (papan + tiang) — harus sama dengan kembaran SDF di shader
+add(new THREE.Mesh(new THREE.BoxGeometry(2.2, .12, 28), mkMat(3, gVertStd)), [0, .45, 0]);
+for (let k = -3; k <= 3; k++) for (const sx of [-1, 1]) {
+  add(new THREE.Mesh(new THREE.CylinderGeometry(.1, .1, 5.4, 12), mkMat(4, gVertStd)), [sx * 1, -1.3, k * 4]);
+}
+// pagar kayu sederhana (hanya raster, terlalu tipis untuk SDF)
+for (const sx of [-1.05, 1.05]) add(new THREE.Mesh(new THREE.BoxGeometry(.06, .06, 28), mkMat(4, gVertStd)), [sx, 1.05, 0]);
+
+// pohon pinus: InstancedMesh; posisi dipilih dengan forestMask yang sama dengan kembaran SDF
+function pineGeometries() {
+  const tiers = [];
+  for (let k = 0; k < 5; k++) {
+    const c = new THREE.ConeGeometry(.25 * (1 - k * .15), .38, 10, 2);
+    const P = c.attributes.position;
+    for (let i = 0; i < P.count; i++) {
+      const x = P.getX(i), y = P.getY(i), z = P.getZ(i), a = Math.atan2(z, x), r = Math.hypot(x, z);
+      const f = 1 + .22 * Math.sin(a * 7 + k * 2.1) * Math.sin(a * 3 - k) * (r > .001 ? 1 : 0);
+      P.setXYZ(i, x * f, y - r * r * 1.1 * (r > .001 ? 1 : 0), z * f);
+    }
+    c.computeVertexNormals();
+    c.rotateY(k * .7); c.translate(0, .12 + k * .15 + .18, 0); tiers.push(c);
+  }
+  const trunk = new THREE.CylinderGeometry(.012, .02, .3, 6); trunk.translate(0, .15, 0);
+  return { foliage: mergeGeometries(tiers.map(t => { t.deleteAttribute('uv'); return t; })), trunk: (trunk.deleteAttribute('uv'), trunk) };
+}
+{
+  let s = 12345; const rnd = () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296;
+  const trees = [];
+  for (let i = 0; i < 120000 && trees.length < 1800; i++) {
+    const x = (rnd() - .5) * 700, z = -380 + rnd() * 520;
+    const h = hfn(x, z);
+    if (h < 1.1 || forestMaskH(x, z, h) < .15 + rnd() * .8) continue;
+    trees.push([x, h, z, 8.5 + rnd() * rnd() * 10.5, rnd() * 6.283]);
+  }
+  const { foliage, trunk } = pineGeometries();
+  const fol = new THREE.InstancedMesh(foliage, mkMat(1, gVertInst), trees.length);
+  const trk = new THREE.InstancedMesh(trunk, mkMat(2, gVertInst), trees.length);
+  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), ps = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+  trees.forEach(([x, y, z, sz, r], i) => {
+    q.setFromAxisAngle(up, r); sc.set(sz, sz * (.9 + .3 * ((i * 7919) % 13) / 13), sz); ps.set(x, y - .3, z);
+    m4.compose(ps, q, sc); fol.setMatrixAt(i, m4); trk.setMatrixAt(i, m4);
+  });
+  add(fol); add(trk);
+  window.__trees = trees.length;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: komposit — raymarch SDF (lampu, air, medan+kanopi, dermaga) dengan depth raster
+// ---------------------------------------------------------------------------
+const cVert = /* glsl */`in vec3 position; void main(){ gl_Position=vec4(position.xy,0.,1.); }`;
+const cFrag = /* glsl */`
+precision highp float;
+uniform sampler2D tAlb, tNor, tPos;
+uniform vec2 uRes; uniform float uTime; uniform mat4 uCamWorld, uProjInv; uniform vec3 uCam; uniform vec3 uSunDir;
+out vec4 outColor;
+${COMMON}
+const float PI=3.14159265;
+vec3 Ln;
+const vec3 sunCol=vec3(1.0,.60,.32)*4.5;
+const vec3 LP=vec3(1.0,1.66,-12.);              // lampu di ujung dermaga
+const vec3 lampCol=vec3(1.0,.58,.24);
+
+float sdBox(vec3 p,vec3 b){ vec3 q=abs(p)-b; return length(max(q,0.))+min(max(q.x,max(q.y,q.z)),0.); }
+
+// ---- kembaran SDF: medan + kanopi hutan (proksi), dermaga ----
+float terrainTop(vec3 p,out float canopy){
+  float h=hfn(p.x,p.z); float m=forestMaskH(p.x,p.z,h); canopy=canopyH(m,p.x,p.z); return h+canopy;
+}
+vec2 scene(vec3 p){
+  float c; float top=terrainTop(p,c);
+  vec2 r=vec2((p.y-top)*.6,0.);
+  float d=sdBox(p-vec3(0,.45,0),vec3(1.1,.06,14.)); if(d<r.x) r=vec2(d,3.);
+  vec3 q=p; q.z=mod(q.z+2.,4.)-2.; q.x=abs(q.x)-1.;
+  d=max(length(q.xz)-.1,abs(p.y+1.3)-2.7); d=max(d,abs(p.z)-14.); if(d<r.x) r=vec2(d,4.);
+  return r;
+}
+vec3 sdfNormal(vec3 p,float t){ vec2 e=vec2(1,-1)*max(.0015,.0006*t);
+  return normalize(e.xyy*scene(p+e.xyy).x+e.yyx*scene(p+e.yyx).x+e.yxy*scene(p+e.yxy).x+e.xxx*scene(p+e.xxx).x); }
+
+// ---- langit fajar ----
+vec3 fogCol(vec3 rd){ return mix(vec3(.56,.48,.48),vec3(.88,.54,.36),pow(max(dot(normalize(vec3(rd.x,0.,rd.z)),normalize(vec3(Ln.x,0.,Ln.z))),0.),3.)); }
+vec3 sky(vec3 rd){
+  float h=max(rd.y,0.);
+  vec3 c=mix(vec3(.95,.55,.36),vec3(.09,.19,.42),pow(h,.38));
+  c=mix(c,vec3(.55,.42,.40),smoothstep(0.,-.2,rd.y)*.8);
+  float s=max(dot(rd,Ln),0.);
+  c+=sunCol*(pow(s,1500.)*3.5+pow(s,60.)*.18+pow(s,8.)*.06+pow(s,2.)*.01);
+  if(rd.y>.01){
+    vec3 q=rd*(1200./rd.y);
+    float cl=smoothstep(.40,.80,fbm3(vec3(q.xz*.0011+vec2(uTime*.004,0.),1.3)));
+    vec3 cc=mix(vec3(.55,.45,.50),vec3(1.5,.75,.45),pow(s,1.5));
+    c=mix(c,cc,cl*.85*smoothstep(.0,.1,rd.y));
+  }
+  return c;
+}
+vec3 skyAmb(vec3 n){ return mix(vec3(.20,.15,.12),vec3(.20,.27,.46),clamp(n.y*.5+.5,0.,1.))*.95; }
+vec3 aerial(vec3 col,float t,vec3 rd){ return mix(col,fogCol(rd)*.9,1.-exp(-t*.0026)); }
+
+float softShadow(vec3 ro,vec3 rd,float k){
+  float res=1.,t=.03;
+  for(int i=0;i<24;i++){ float h=scene(ro+rd*t).x; res=min(res,k*h/t); t+=clamp(h,.08,12.); if(res<.005||t>180.) break; }
+  res=clamp(res,0.,1.); return res*res*(3.-2.*res);
+}
+float softShadowFast(vec3 ro,vec3 rd,float k){
+  float res=1.,t=.06;
+  for(int i=0;i<14;i++){ float h=scene(ro+rd*t).x; res=min(res,k*h/t); t+=clamp(h,.15,16.); if(res<.01||t>160.) break; }
+  res=clamp(res,0.,1.); return res*res*(3.-2.*res);
+}
+float calcAO(vec3 p,vec3 n){
+  float occ=0.,sca=1.;
+  for(int i=0;i<3;i++){ float h=.04+.30*float(i)/2.; float d=scene(p+h*n).x; occ+=(h-d)*sca; sca*=.82; }
+  return clamp(1.-1.6*occ,0.,1.);
+}
+float lampGlow(vec3 ro,vec3 rd,float tmax){
+  float t0=clamp(dot(LP-ro,rd),0.,tmax); vec3 c=LP-ro-rd*t0; return 1./(dot(c,c)*6.+.02);
+}
+
+// ---- trace sekunder (pantulan air) ----
+vec3 traceScene(vec3 ro,vec3 rd){
+  float t=.15; vec2 h=vec2(0.); bool hit=false;
+  for(int i=0;i<40;i++){ h=scene(ro+rd*t); if(h.x<.004*t){hit=true;break;} t+=max(h.x,.012*t); if(t>1000.) break; }
+  vec3 col;
+  if(!hit){ col=sky(rd); t=2000.; }
+  else {
+    vec3 p=ro+rd*t, n=sdfNormal(p,t);
+    vec3 alb=matAlbedo(h.y,p,n);
+    float sh=softShadowFast(p+n*(.05+.004*t),Ln,8.);
+    float nl=max(dot(n,Ln),0.);
+    col=alb*(nl*sunCol*sh*.7+skyAmb(n)*.8);
+    vec3 lv=LP-p; float ld2=dot(lv,lv); col+=alb*lampCol*5.*max(dot(n,lv*inversesqrt(ld2)),0.)/(ld2+.5);
+    col=aerial(col,t,rd);
+  }
+  col+=lampCol*lampGlow(ro,rd,min(t,2000.))*.05;
+  return col;
+}
+
+// ---- shading PBR sederhana + SDF shadow/AO ----
+vec3 shade(vec3 p,vec3 n,vec3 rd,vec3 alb,float rough){
+  vec3 V=-rd;
+  float sh=softShadow(p+n*.03,Ln,7.);
+  float ao=calcAO(p,n);
+  float ndl=max(dot(n,Ln),0.), ndv=max(dot(n,V),1e-3);
+  vec3 H=normalize(Ln+V); float ndh=max(dot(n,H),0.), vdh=max(dot(V,H),0.);
+  float a=max(rough*rough,.003), a2=a*a, dd=ndh*ndh*(a2-1.)+1.; float D=a2/(PI*dd*dd);
+  float F=.04+.96*pow(1.-vdh,5.);
+  float k=(rough+1.)*(rough+1.)/8.; float G=(ndl/(ndl*(1.-k)+k))*(ndv/(ndv*(1.-k)+k));
+  vec3 direct=(alb*(1.-F)*ndl*.8+D*F*G/(4.*ndv+1e-3))*sunCol*sh;
+  vec3 amb=skyAmb(n)*ao;
+  amb+=vec3(.45,.30,.20)*.15*clamp(.5-.5*n.y,0.,1.)*ao;
+  vec3 col=alb*amb+direct;
+  vec3 lv=LP-p; float ld2=dot(lv,lv);
+  col+=alb*lampCol*7.*max(dot(n,lv*inversesqrt(ld2)),0.)/(ld2+.5)*ao;
+  return col;
+}
+
+// ---- air ----
+float wave(vec2 q){ return .05*fbm2(vec3(q*.55,uTime*.15))+.016*fbm2(vec3(q*2.7,uTime*.32)); }
+vec3 shadeWater(vec3 ro,vec3 rd,float tw){
+  vec3 p=ro+rd*tw;
+  float dist=tw; float e=.06;
+  float w0=wave(p.xz); vec2 g=vec2(wave(p.xz+vec2(e,0.))-w0,wave(p.xz+vec2(0.,e))-w0)/e;
+  g*=1./(1.+dist*.012);
+  vec3 n=normalize(vec3(-g.x,1.,-g.y));
+  float ndv=max(dot(n,-rd),.02);
+  vec3 R=reflect(rd,n); R.y=abs(R.y);
+  vec3 refl=traceScene(p+vec3(0,.05,0),R);
+  float F=.02+.98*pow(1.-ndv,5.);
+  // bagian bawah air: absorpsi + dasar danau
+  vec3 rr=refract(rd,n,1./1.33);
+  float bedY=hfn(p.x,p.z); float depth=max(-bedY,.05)/max(-rr.y,.15);
+  vec3 bp=p+rr*depth; bp.y=hfn(bp.x,bp.z); float depth2=max(-bp.y,.05)/max(-rr.y,.15);
+  vec3 bed=matAlbedo(0.,bp,vec3(0,1,0))*(skyAmb(vec3(0,1,0))*.5+sunCol*.05*exp(-depth2*.6));
+  vec3 absorb=exp(-depth2*vec3(.55,.16,.10));
+  vec3 deep=vec3(.010,.032,.040)*(skyAmb(vec3(0,1,0))*1.5+vec3(.1,.08,.05));
+  vec3 under=bed*absorb+deep*(1.-absorb);
+  vec3 col=refl*F+under*(1.-F);
+  // buih halus di tepi
+  col+=vec3(.5,.55,.55)*smoothstep(.22,0.,-bedY)*fbm2(vec3(p.xz*3.,uTime*.3))*.25;
+  return col;
+}
+
+// ---- kabut volumetrik (SDF-shadowed) + cahaya lampu ----
+float fogDens(vec3 p){
+  float lake=smoothstep(95.,40.,length((p.xz-vec2(0.,-70.))*vec2(.8,1.)));
+  float low=exp(-max(p.y,0.)*.30);
+  float base=.004*exp(-max(p.y,0.)*.05)+.052*lake*low+.008*low;
+  if(base<2e-4) return 0.;
+  float n=.55+.9*fbm2(p*vec3(.045,.12,.045)+vec3(uTime*.02,0.,uTime*.008));
+  return (.004*exp(-max(p.y,0.)*.05)+.052*lake*low*n+.008*low)*(.7+.6*n);
+}
+float sunVis(vec3 p){
+  float res=1.,t=.8;
+  for(int i=0;i<4;i++){ float h=scene(p+Ln*t).x; res=min(res,4.*h/t); t+=clamp(h,1.2,24.); if(res<.02) break; }
+  return clamp(res,0.,1.);
+}
+vec3 volumetric(vec3 ro,vec3 rd,float tMax,vec3 col){
+  const int N=10; float dt=tMax/float(N);
+  float jit=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
+  float cs=dot(rd,Ln), g=.55; float phase=min((1.-g*g)/(4.*PI*pow(1.+g*g-2.*g*cs,1.5)),.8);
+  float T=1., vis=1.; vec3 S=vec3(0.);
+  for(int i=0;i<N;i++){
+    float tt=(float(i)+jit)*dt; vec3 p=ro+rd*tt;
+    float d=fogDens(p); if(d<1e-4) continue;
+    if((i&1)==0) vis=sunVis(p);
+    vec3 lv=p-LP; float r2=dot(lv,lv);
+    vec3 Li=(sunCol*vis*(phase*.42+.01)+skyAmb(vec3(0,1,0))*.28+lampCol*2.0/(r2+3.))*d;
+    float ext=exp(-d*dt*1.0);
+    S+=T*Li*(1.-ext)/max(d,1e-4);
+    T*=ext;
+  }
+  return col*T+S;
+}
+
+vec3 aces(vec3 x){ x*=.48; return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.); }
+
+void main(){
+  Ln=normalize(uSunDir);
+  vec2 uv=gl_FragCoord.xy/uRes;
+  vec4 v=uProjInv*vec4(uv*2.-1.,1.,1.);
+  vec3 rd=normalize((uCamWorld*vec4(normalize(v.xyz/v.w),0.)).xyz), ro=uCam;
+
+  ivec2 px=ivec2(gl_FragCoord.xy);
+  vec4 P=texelFetch(tPos,px,0); bool rhit=P.w>.5; float tR=rhit?P.w:1e5;
+
+  float tw=(rd.y<0.&&ro.y>0.)?-ro.y/rd.y:-1.;
+  bool whit=tw>0.&&tw<tR;
+  // lampu (SDF murni, emisif)
+  float tL=-1.;
+  { vec3 oc=ro-LP; float b=dot(oc,rd), c=dot(oc,oc)-.15*.15, disc=b*b-c;
+    if(disc>0.){ float t=-b-sqrt(disc); if(t>0.&&t<min(tR,whit?tw:1e5)) tL=t; } }
+
+  vec3 col; float tHit;
+  if(tL>0.){ col=lampCol*9.; tHit=tL; }
+  else if(whit){ col=shadeWater(ro,rd,tw); tHit=tw; }
+  else if(rhit){
+    vec4 A=texelFetch(tAlb,px,0), N=texelFetch(tNor,px,0);
+    col=shade(P.xyz,normalize(N.xyz),rd,A.rgb,A.a); tHit=tR;
+  } else { col=sky(rd); tHit=3000.; }
+
+  col=aerial(col,tHit>2900.?0.:tHit,rd);
+  col+=lampCol*lampGlow(ro,rd,min(tHit,3000.))*.03;
+  col=volumetric(ro,rd,min(tHit,260.),col);
+
+  col=aces(col);
+  vec2 q=uv-.5; col*=1.-.7*dot(q,q)*1.3;
+  col=mix(col,vec3(dot(col,vec3(.3,.59,.11))),-.08);   // sedikit saturasi
+  col+=(fract(sin(dot(gl_FragCoord.xy+uTime,vec2(12.9898,78.233)))*43758.5453)-.5)*.014;
+  outColor=vec4(pow(max(col,0.),vec3(1./2.2)),1.);
+}`;
+
+// arah matahari: pilih azimut di depan kamera dengan punggungan terendah (celah gunung), elevasi sedikit di atasnya
+function pickSun() {
+  let best = null;
+  for (let az = -50; az <= 50; az += 1) {
+    const a = az * Math.PI / 180, dx = Math.sin(a), dz = -Math.cos(a);
+    let maxAng = 0;
+    for (let t = 20; t < 650; t += 8) maxAng = Math.max(maxAng, Math.atan2(hfn(3 + dx * t, 24 + dz * t) - 3.7, t));
+    if (!best || maxAng < best.maxAng) best = { a, maxAng };
+  }
+  const el = Math.max(best.maxAng + 0.02, 0.05);
+  return { dir: new THREE.Vector3(Math.sin(best.a) * Math.cos(el), Math.sin(el), -Math.cos(best.a) * Math.cos(el)), az: best.a };
+}
+const sun = pickSun();
+
+const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.RawShaderMaterial({
+  glslVersion: THREE.GLSL3, vertexShader: cVert, fragmentShader: cFrag, depthTest: false, depthWrite: false,
+  uniforms: {
+    tAlb: { value: null }, tNor: { value: null }, tPos: { value: null },
+    uRes: { value: new THREE.Vector2() }, uTime: { value: 0 }, uSunDir: { value: sun.dir },
+    uCamWorld: { value: camera.matrixWorld }, uProjInv: { value: camera.projectionMatrixInverse },
+    uCam: { value: camera.position },
+  },
+}));
+quad.frustumCulled = false;
+const quadScene = new THREE.Scene(); quadScene.add(quad);
+const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+const drawSize = new THREE.Vector2();
+function resize() {
+  renderer.getDrawingBufferSize(drawSize);
+  gRT.setSize(drawSize.x, drawSize.y); quad.material.uniforms.uRes.value.copy(drawSize);
+  quad.material.uniforms.tAlb.value = gRT.textures[0];
+  quad.material.uniforms.tNor.value = gRT.textures[1];
+  quad.material.uniforms.tPos.value = gRT.textures[2];
+  for (const t of gRT.textures) t.minFilter = t.magFilter = THREE.NearestFilter;
+}
+resize();
+
+// ---- free god / fly controller + speed gears (F toggle fly/walk, Scroll/1-5 gears, R reset) ----
+const GEARS = [3, 10, 30, 90, 240];
+const groundY = (x, z) => { let g = hfn(x, z); if (Math.abs(x) < 1.0 && z > -14 && z < 14) g = Math.max(g, .5); return g; };
+const spawnY = () => groundY(0.0, 7) + 1.7;
+const st = { x: 0.0, y: spawnY(), z: 7, yaw: -sun.az * 0.5, pitch: 0.02, fly: true, gear: 1 };
+const modeEl = document.getElementById('mode'), gearEl = document.getElementById('gear'), spdEl = document.getElementById('spd');
+function updateHud() {
+  if (modeEl) modeEl.textContent = st.fly ? 'FLY' : 'WALK';
+  if (gearEl) gearEl.textContent = st.gear + 1;
+  if (spdEl) spdEl.textContent = GEARS[st.gear];
+}
+function applyCam(t = 0) {
+  if (!st.fly) st.y = groundY(st.x, st.z) + 1.7 + Math.sin(t * .6) * .01;
+  camera.position.set(st.x, st.y, st.z);
+  camera.rotation.set(st.pitch, st.yaw, 0); camera.updateMatrixWorld();
+}
+applyCam(); updateHud();
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+  if (e.repeat) return;
+  if (e.code === 'KeyF') { st.fly = !st.fly; if (!st.fly) st.y = groundY(st.x, st.z) + 1.7; updateHud(); }
+  else if (e.code === 'KeyR') { st.x = 0.0; st.z = 7; st.y = spawnY(); st.yaw = -sun.az * 0.5; st.pitch = 0.02; }
+  else if (e.code === 'BracketLeft') { st.gear = Math.max(0, st.gear - 1); updateHud(); }
+  else if (e.code === 'BracketRight') { st.gear = Math.min(GEARS.length - 1, st.gear + 1); updateHud(); }
+  else if (e.code >= 'Digit1' && e.code <= 'Digit5') { st.gear = e.code.charCodeAt(5) - 49; updateHud(); }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('wheel', e => {
+  st.gear = Math.max(0, Math.min(GEARS.length - 1, st.gear + (e.deltaY < 0 ? 1 : -1)));
+  updateHud();
+}, { passive: true });
+let drag = null;
+const cv = renderer.domElement;
+cv.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; cv.setPointerCapture(e.pointerId); cv.style.cursor = 'grabbing'; });
+addEventListener('pointerup', () => { drag = null; cv.style.cursor = 'grab'; });
+addEventListener('pointermove', e => { if (!drag) return;
+  st.yaw -= (e.clientX - drag[0]) * .0035; st.pitch = Math.max(-1.55, Math.min(1.55, st.pitch - (e.clientY - drag[1]) * .0035)); drag = [e.clientX, e.clientY]; });
+function walk(dt) {
+  const f = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+  const r = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  const u = st.fly ? ((keys.Space || keys.KeyE ? 1 : 0) - (keys.KeyQ || keys.KeyC || keys.ControlLeft ? 1 : 0)) : 0;
+  if (!f && !r && !u) return;
+  const sp = GEARS[st.gear] * dt * (keys.ShiftLeft || keys.ShiftRight ? 2.5 : 1);
+  const cp = st.fly ? Math.cos(st.pitch) : 1;
+  const dx = (-Math.sin(st.yaw) * cp * f + Math.cos(st.yaw) * r) * sp;
+  const dy = (st.fly ? (Math.sin(st.pitch) * f + u) * sp : 0);
+  const dz = (-Math.cos(st.yaw) * cp * f - Math.sin(st.yaw) * r) * sp;
+  if (st.fly) {
+    st.x += dx; st.y += dy; st.z += dz;
+  } else {
+    const nx = st.x + dx, nz = st.z + dz;
+    if (groundY(nx, nz) > .15 && groundY(nx, nz) < 40) { st.x = nx; st.z = nz; }
+  }
+}
+addEventListener('resize', () => {
+  if (STILL) return;
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); resize();
+});
+
+function frame(time) {
+  applyCam(time);
+  quad.material.uniforms.uTime.value = time;
+  renderer.setRenderTarget(gRT); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(rasterScene, camera);
+  renderer.setRenderTarget(null); renderer.render(quadScene, ortho);
+}
+window.__still = (time, o = {}) => { Object.assign(st, o); frame(time); };
+window.__info = () => ({ trees: window.__trees, sun: sun.dir.toArray(), az: sun.az });
+let last = performance.now(), acc = 0, n = 0, prev = performance.now();
+const anyMoveKey = () => !!(keys.KeyW || keys.KeyA || keys.KeyS || keys.KeyD || keys.ArrowUp || keys.ArrowDown || keys.ArrowLeft || keys.ArrowRight || keys.Space || keys.KeyE || keys.KeyQ || keys.KeyC || keys.ControlLeft);
+if (!STILL) renderer.setAnimationLoop((ms) => {
+  walk(Math.min((ms - prev) / 1000, .1)); prev = ms;
+  if (!drag && !anyMoveKey()) st.yaw += Math.sin(ms * .00012) * .00008;
+  frame(ms / 1000);
+  acc += ms - last; last = ms; if (++n === 30) { document.getElementById('fps').textContent = (30000 / acc).toFixed(0) + ' fps'; acc = 0; n = 0; }
+});
+window.__ready = true;
+</script>
+</body>
+</html>
